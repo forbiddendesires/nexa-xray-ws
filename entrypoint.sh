@@ -16,6 +16,17 @@ fi
 # used instead of WebSocket: the platform edge (Cloudflare + Caddy)
 # let plain requests through to Xray but WebSocket upgrades hung
 # with no 101 response, while packet-up is ordinary HTTP POST/GET.
+# Optional: WireGuard exit (e.g. GetIP Taiwan IPv6) via wireproxy,
+# a userspace WireGuard client exposing SOCKS5 on 127.0.0.1:1080.
+# Enabled when WG_PRIVATE_KEY is set; IPv6 destinations exit via
+# WireGuard, IPv4 goes direct (the peer is IPv6-only).
+WG_OUTBOUND=""
+WG_ROUTING=""
+if [ -n "${WG_PRIVATE_KEY:-}" ]; then
+  WG_OUTBOUND=', { "protocol": "socks", "tag": "wg", "settings": { "servers": [ { "address": "127.0.0.1", "port": 1080 } ] } }'
+  WG_ROUTING=', "routing": { "domainStrategy": "IPIfNonMatch", "rules": [ { "type": "field", "ip": [ "::/0" ], "outboundTag": "wg" } ] }'
+fi
+
 cat > /tmp/xray.json <<EOF
 {
   "log": { "loglevel": "warning" },
@@ -28,6 +39,7 @@ cat > /tmp/xray.json <<EOF
         "clients": [ { "id": "${UUID}" } ],
         "decryption": "none"
       },
+      "sniffing": { "enabled": true, "destOverride": [ "http", "tls", "quic" ] },
       "streamSettings": {
         "network": "xhttp",
         "xhttpSettings": { "path": "${WS_PATH}", "mode": "packet-up" }
@@ -36,8 +48,8 @@ cat > /tmp/xray.json <<EOF
   ],
   "outbounds": [
     { "protocol": "freedom", "tag": "direct" },
-    { "protocol": "blackhole", "tag": "block" }
-  ]
+    { "protocol": "blackhole", "tag": "block" }${WG_OUTBOUND}
+  ]${WG_ROUTING}
 }
 EOF
 
@@ -99,6 +111,36 @@ mkdir -p /tmp/client_body /tmp/proxy /tmp/fastcgi /tmp/uwsgi /tmp/scgi
 /usr/local/bin/xray run -test -c /tmp/xray.json
 nginx -t -c /tmp/nginx.conf -e /dev/stderr
 
+WG_PID=""
+if [ -n "${WG_PRIVATE_KEY:-}" ]; then
+  if ! command -v wireproxy >/dev/null 2>&1; then
+    echo "Downloading wireproxy (not baked into the image)..."
+    curl -fsSL -o /tmp/wireproxy.tar.gz \
+      https://github.com/pufferffish/wireproxy/releases/latest/download/wireproxy_linux_amd64.tar.gz
+    tar -xzf /tmp/wireproxy.tar.gz -C /tmp wireproxy
+    chmod +x /tmp/wireproxy
+    PATH="/tmp:${PATH}"
+  fi
+  cat > /tmp/wireproxy.conf <<WGEOF
+[Interface]
+Address = ${WG_ADDRESS}
+PrivateKey = ${WG_PRIVATE_KEY}
+DNS = 2001:4860:4860::8888
+
+[Peer]
+PublicKey = ${WG_PEER_PUBKEY}
+Endpoint = ${WG_ENDPOINT}
+AllowedIPs = ::/0
+PersistentKeepalive = 25
+
+[Socks5]
+BindAddress = 127.0.0.1:1080
+WGEOF
+  wireproxy -c /tmp/wireproxy.conf &
+  WG_PID=$!
+  echo "WireGuard exit enabled via wireproxy SOCKS5 127.0.0.1:1080"
+fi
+
 /usr/local/bin/xray run -c /tmp/xray.json &
 XRAY_PID=$!
 
@@ -123,7 +165,7 @@ if [ -n "${TUNNEL_TOKEN:-}" ]; then
   echo "Cloudflare Tunnel enabled (origin http://127.0.0.1:18080)"
 fi
 
-trap 'kill ${XRAY_PID} ${NGINX_PID} ${CF_PID} 2>/dev/null || true; exit 0' TERM INT
+trap 'kill ${XRAY_PID} ${NGINX_PID} ${CF_PID} ${WG_PID} 2>/dev/null || true; exit 0' TERM INT
 
 echo "Listening on 0.0.0.0:${PORT}, WS path ${WS_PATH}"
 
@@ -133,9 +175,12 @@ while kill -0 "${XRAY_PID}" 2>/dev/null && kill -0 "${NGINX_PID}" 2>/dev/null; d
   if [ -n "${CF_PID}" ] && ! kill -0 "${CF_PID}" 2>/dev/null; then
     break
   fi
+  if [ -n "${WG_PID}" ] && ! kill -0 "${WG_PID}" 2>/dev/null; then
+    break
+  fi
   sleep 5
 done
 
 echo "ERROR: xray, nginx or cloudflared exited; shutting down." >&2
-kill "${XRAY_PID}" "${NGINX_PID}" ${CF_PID} 2>/dev/null || true
+kill "${XRAY_PID}" "${NGINX_PID}" ${CF_PID} ${WG_PID} 2>/dev/null || true
 exit 1
